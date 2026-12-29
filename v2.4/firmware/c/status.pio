@@ -9,20 +9,18 @@
     set x, 31                 ; Used if status is not ready yet; try again.
 
 .wrap_target
-    mov osr, null    side 1  ; become inputs
-    out pindirs, 8         
+    mov osr, null    side 1     ; become inputs
+    out pindirs, 8          [7] ; holdoff after strobe to ignore rising-edge bounce
 
-    wait 0 gpio 26           ; wait for READ STATUS strobe -----------------------
+    wait 0 gpio 26              ; wait for READ STATUS strobe -----------------------
 
-    mov osr, ~ null          ; become outputs
-    out pindirs, 8         
+    mov osr, ~ null             ; become outputs
+    out pindirs, 8
 
-    pull noblock     side 0  ; byte from FIFO, or 0 from X
-    out pins, 8      side 0
+    pull noblock     side 0     ; byte from FIFO, or 31 from X
+    out pins, 8      side 0 [5] ; holdoff during strobe to ignore falling-edge bounce
 
-    wait 1 gpio 26           ; wait for strobe to finish -------
-    nop           [3]
-
+    wait 1 gpio 26          [1] ; wait for strobe to finish + hold time -------
 .wrap
 
 % c-sdk {
@@ -30,7 +28,7 @@
 void status_pio_init(PIO pio, uint sm, uint offset) {
 
    pio_sm_config cf = status_pio_program_get_default_config(offset);
-   sm_config_set_clkdiv(&cf, 1);  // CLOCK DIVISOR
+   sm_config_set_clkdiv(&cf, 2);  // CLOCK DIVISOR (16ns per cycle at 125MHz)
 
    // SIDE:
    sm_config_set_sideset_pin_base(&cf, 16);  // Pin 16 == Direction.

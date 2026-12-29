@@ -15,7 +15,7 @@ pico_generate_pio_header(${PROJECT}  ${CMAKE_CURRENT_LIST_DIR}/read.pio)
 pico_generate_pio_header(${PROJECT}  ${CMAKE_CURRENT_LIST_DIR}/write.pio)
 
 target_sources(${PROJECT} PRIVATE bonobo.cpp bootdata.h _loados.decb.h)
-target_link_libraries(${PROJECT} PRIVATE pico_stdlib hardware_pio hardware_dma)
+target_link_libraries(${PROJECT} PRIVATE pico_stdlib hardware_pio)
 pico_add_extra_outputs(${PROJECT})
 
 pico_enable_stdio_usb(${PROJECT} 1)

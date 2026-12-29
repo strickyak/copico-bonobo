@@ -5,7 +5,6 @@
 // HINT: $ minicom -b 115200 -D /dev/ttyACM0
 
 #include <hardware/clocks.h>
-#include <hardware/dma.h>
 #include <hardware/pio.h>
 #include <hardware/structs/systick.h>
 #include <hardware/timer.h>
@@ -267,16 +266,13 @@ void TimerStart(uint micros) {
   //       round 1000000 / 2000
   // 500
 
-  // TODO -- paranoid? Make sure GPIO owns these pins.
-  OutPin(G_CART, 1);
-  OutPin(G_NMI, 1);
-  OutPin(G_HALT, 1);
-  OutPin(G_RESET, 1);
-  OutPin(G_SPOON, 1);
-
   if (micros) {
     // micros is positive -- set the timer.
     if (!timer_is_running) { // idempotent
+        OutPin(G_CART, 1);
+        OutPin(G_NMI, 1);
+        OutPin(G_HALT, 1);
+        OutPin(G_SPOON, 1);
         alarm_pool_init_default();
         add_repeating_timer_us(micros, TimerCallback, nullptr, &TimerData);
         timer_is_running = true;
@@ -290,58 +286,34 @@ void TimerStart(uint micros) {
   }
 }
 
-byte dma_buffer[555];  // Max is supposed to be 64-ish.
+byte xfer_buffer[555];  // Max is supposed to be 64-ish.
 
-void StartDmaTx(PIO pio, int sm, int channel, dma_channel_config* config,
-                uint size) {
-  channel_config_set_read_increment(config, true);
-  channel_config_set_write_increment(config, false);
-  channel_config_set_dreq(config, pio_get_dreq(pio, sm, /*is_tx*/ true));
-
-  channel_config_set_transfer_data_size(config, DMA_SIZE_8);
-  channel_config_set_irq_quiet(config, true);
-
-  channel_config_set_enable(config, true);
-
-  auto txfifo = &pio->txf[sm];
-
-  dma_channel_configure(channel,     // Channel to be configured
-                        config,      // The configuration we just created
-                        txfifo,      // The initial write address
-                        dma_buffer,  // The initial read address
-                        size,        // Number of transfers,
-                        true         // Start immediately.
-  );
-}
-
-void StartDmaRx(PIO pio, int sm, int channel, dma_channel_config* config,
-                uint size) {
-  // enable DMA: coco writes become Rx inputs, get copied to dma_buffer.
-  channel_config_set_read_increment(config, false);
-  channel_config_set_write_increment(config, true);
-  channel_config_set_dreq(config, pio_get_dreq(pio, sm, /*is_tx*/ false));
-
-  channel_config_set_transfer_data_size(config, DMA_SIZE_8);
-  channel_config_set_irq_quiet(config, true);
-
-  channel_config_set_enable(config, true);
-
-  auto rxfifo = &pio->rxf[sm];
-
-  dma_channel_configure(channel,     // Channel to be configured
-                        config,      // The configuration we just created
-                        dma_buffer,  // The initial write address
-                        rxfifo,      // The initial read address
-                        size,        // Number of transfers
-                        true         // Start immediately.
-  );
-}
-
-void OperatePortals(PIO pio, int channel, dma_channel_config* config) {
+void OperatePortals(PIO pio) {
   constexpr uint smC = 0, smS = 1, smR = 2,
                  smW = 3;  // control, status, read, & write.
   int count = 0;
   uint num_bytes_from_coco = 0;
+  uint rx_got = 0;
+  uint rx_extra = 0;
+  uint tx_idx = 0;
+  uint tx_len = 0;
+  byte last_cmd = 0;
+  absolute_time_t last_cmd_time = get_absolute_time();
+  bool warned_smS = false;
+
+  auto pump_fifos = [&]() {
+    while (tx_idx < tx_len && !pio_sm_is_tx_fifo_full(pio, smR)) {
+      pio_sm_put(pio, smR, xfer_buffer[tx_idx++]);
+    }
+    while (!pio_sm_is_rx_fifo_empty(pio, smW)) {
+      byte b = (byte)pio_sm_get(pio, smW);
+      if (rx_got < num_bytes_from_coco) {
+        xfer_buffer[rx_got++] = b;
+      } else {
+        rx_extra++;
+      }
+    }
+  };
 
   while (true) {
     byte octet;
@@ -352,69 +324,119 @@ void OperatePortals(PIO pio, int channel, dma_channel_config* config) {
       break;
     }
 
+    pump_fifos();
+
     ////////////// From MCP
     // Attempt to get a byte from the MCP.
     // If we get one, add it to the McpBuf.
     if (TryGetByte(&octet)) {
       McpBuf.Put(octet);
     }
+
+    if (count > 0 && !warned_smS && !pio_sm_is_tx_fifo_empty(pio, smS) &&
+        absolute_time_diff_us(last_cmd_time, get_absolute_time()) > 100000) {
+      warned_smS = true;
+      printf("[WARN: smS 'b' unread >100ms, last_cmd=%u smS=%u smR=%u tx=%u/%u smW=%u rx=%u/%u]\n",
+             last_cmd, pio_sm_get_tx_fifo_level(pio, smS),
+             pio_sm_get_tx_fifo_level(pio, smR), tx_idx, tx_len,
+             pio_sm_get_rx_fifo_level(pio, smW), rx_got, num_bytes_from_coco);
+    }
     ////////////// From COCO
 
     if (TryFifoGet(pio, smC, &octet)) {  // octet <- byte via Control Write
+      pump_fifos();
+      const byte cmd_octet = octet;
+      last_cmd = cmd_octet;
+      last_cmd_time = get_absolute_time();
+      warned_smS = false;
 
-      if (1 <= octet && octet <= 100) {
+      if (1 <= cmd_octet && cmd_octet <= 100) {
         // COCO READS n BYTES FROM MCP.
-        uint n = octet;
+        uint n = cmd_octet;
 
         uint buffered;
+        bool warned_wait = false;
+        absolute_time_t wait_start = get_absolute_time();
         do {
+          if (gpio_get(G_RESET) == false) {
+            printf("\nOperate got RESET while waiting for %d bytes (have %d)\n", n, McpBuf.NumBytesBuffered());
+            return;
+          }
           if (TryGetByte(&octet)) {
             McpBuf.Put(octet);
           }
           buffered = McpBuf.NumBytesBuffered();
+          if (!warned_wait && buffered < n &&
+              absolute_time_diff_us(wait_start, get_absolute_time()) > 100000) {
+            warned_wait = true;
+            printf("[WARN: stalled >100ms waiting for %u bytes, have %u]\n", n, buffered);
+          }
         } while (buffered < n);
 
-        for (uint i = 0; i < n; i++) {
-          dma_buffer[i] = McpBuf.Take();
+        if (tx_idx < tx_len || !pio_sm_is_tx_fifo_empty(pio, smR)) {
+          printf("[WARN: smR leftover before cmd=%u: tx=%u/%u fifo=%u]\n",
+                 cmd_octet, tx_idx, tx_len, pio_sm_get_tx_fifo_level(pio, smR));
+          pio_sm_clear_fifos(pio, smR);
         }
 
-        StartDmaTx(pio, smR, channel, config, n);
+        for (uint i = 0; i < n; i++) {
+          xfer_buffer[i] = McpBuf.Take();
+        }
+        tx_idx = 0;
+        tx_len = n;
+        pump_fifos();  // Prime smR TX FIFO BEFORE pushing 'b'!
 
-      } else if (101 <= octet && octet <= 200) {
+      } else if (101 <= cmd_octet && cmd_octet <= 200) {
         // COCO WRITES n BYTES TO MCP.
-        uint n = octet - 100;
-        // printf("[%d]  %d: coco writes %d bytes for MCP\n", count, octet, n);
-        // printf("[%c,%c]\n", '0' + count, 'a' + octet - 100);
+        uint n = cmd_octet - 100;
 
         if (num_bytes_from_coco != 0) {
           printf(
               "Got octet %d but num_bytes_from_coco is %d and it should be "
               "zero.\n",
-              octet, num_bytes_from_coco);
+              cmd_octet, num_bytes_from_coco);
           Panic();
         }
 
-        StartDmaRx(pio, smW, channel, config, n);
+        if (rx_extra > 0 || !pio_sm_is_rx_fifo_empty(pio, smW)) {
+          printf("[WARN: smW leftover before cmd=%u: extra=%u fifo=%u]\n",
+                 cmd_octet, rx_extra, pio_sm_get_rx_fifo_level(pio, smW));
+          pio_sm_clear_fifos(pio, smW);
+        }
 
         num_bytes_from_coco = n;
+        rx_got = 0;
+        rx_extra = 0;
 
-      } else if (octet == 250) {
+      } else if (cmd_octet == 250) {
         // QUERY SIZE OF MCP IN BUFFER
+        if (tx_idx < tx_len || !pio_sm_is_tx_fifo_empty(pio, smR)) {
+          printf("[WARN: smR leftover before cmd=250: tx=%u/%u fifo=%u]\n",
+                 tx_idx, tx_len, pio_sm_get_tx_fifo_level(pio, smR));
+          pio_sm_clear_fifos(pio, smR);
+        }
+
         uint size = McpBuf.NumBytesBuffered();
 
-        dma_buffer[0] = (byte)(size >> 8);
-        dma_buffer[1] = (byte)(size >> 0);
+        xfer_buffer[0] = (byte)(size >> 8);
+        xfer_buffer[1] = (byte)(size >> 0);
+        tx_idx = 0;
+        tx_len = 2;
+        pump_fifos();  // Prime smR TX FIFO BEFORE pushing 'b'!
 
-        constexpr uint n = 2;
-        StartDmaTx(pio, smR, channel, config, n);
-
-      } else if (octet == 251) {
+      } else if (cmd_octet == 251) {
         // PUSH num_bytes_from_coco TO MCP.
+        pump_fifos();
 
         if (!(1 <= num_bytes_from_coco && num_bytes_from_coco <= 100)) {
-          printf("Got octet %d (PUSH) but num_bytes_from_coco is %d\n", octet,
+          printf("Got octet %d (PUSH) but num_bytes_from_coco is %d\n", cmd_octet,
                  num_bytes_from_coco);
           Panic();
+        }
+        if (rx_got != num_bytes_from_coco || rx_extra != 0) {
+          printf("[WARN: PUSH got=%u/%u extra=%u smW_pc=%u g_wd=%d]\n",
+                 rx_got, num_bytes_from_coco, rx_extra,
+                 pio_sm_get_pc(pio, smW), gpio_get(G_WD));
         }
 
         // First byte of the group is 128 plus the size of the payload.
@@ -422,40 +444,47 @@ void OperatePortals(PIO pio, int channel, dma_channel_config* config) {
         PutByte(128 + num_bytes_from_coco);
         // Now send that many data bytes.
         for (uint i = 0; i < num_bytes_from_coco; i++) {
-          PutByte(dma_buffer[i]);
+          PutByte(xfer_buffer[i]);
         }
         num_bytes_from_coco = 0;
+        rx_got = 0;
+        rx_extra = 0;
 
-      } else if (octet == 252) {
+      } else if (cmd_octet == 252) {
         // Bonobo Presence Query
-        // printf("\n[%d] Probe 252->'b'\n", count);
         McpBuf.Reset();
+        tx_idx = tx_len = 0;
+        rx_got = rx_extra = num_bytes_from_coco = 0;
 
-      } else if (octet == 249) {
+      } else if (cmd_octet == 249) {
         // Start the 2000 Hz Timer
         TimerStart(500 /* 2000 Hz */);
 
-      } else if (octet == 248) {
+      } else if (cmd_octet == 248) {
         // Start the Programmable Timer,
-        // First, use command 102 to write 2 bytes to the dma_buffer.
-        uint micros = (((uint)dma_buffer[0]) << 8) + (uint)dma_buffer[1];
+        // First, use command 102 to write 2 bytes to the xfer_buffer.
+        pump_fifos();
+        if (rx_got != num_bytes_from_coco || rx_extra != 0) {
+          printf("[WARN: cmd=248 got=%u/%u extra=%u smW_pc=%u g_wd=%d buf=%02x %02x]\n",
+                 rx_got, num_bytes_from_coco, rx_extra,
+                 pio_sm_get_pc(pio, smW), gpio_get(G_WD),
+                 xfer_buffer[0], xfer_buffer[1]);
+        }
+        uint micros = (((uint)xfer_buffer[0]) << 8) + (uint)xfer_buffer[1];
         TimerStart(micros);
         num_bytes_from_coco = 0;
+        rx_got = 0;
+        rx_extra = 0;
 
       } else {
-        printf("\n[%d] Panic: bad command byte %d\n", count, octet);
+        printf("\n[%d] Panic: bad command byte %d\n", count, cmd_octet);
         Panic();
       }  // what octet
 
+      if (!pio_sm_is_tx_fifo_empty(pio, smS)) {
+        printf("[WARN: smS fifo non-empty after cmd=%d]\n", cmd_octet);
+      }
       FifoPut(pio, smS, 'b');  // Good Status is 'b' for bonobo.
-
-      if (1 <= octet && octet <= 100) {
-        const uint n = octet;
-      }
-
-      if (octet == 250) {
-        const uint n = 2;
-      }
 
       count++;
     }  // if TryFifoGet -> octet
@@ -603,7 +632,6 @@ void InitializePins(PIO pio) {
 
 int main2() {
   McpBuf.Reset();
-  dma_unclaim_mask(0xFFF);
 
   const PIO pio = pio0;  // Only use pio0.
 
@@ -612,21 +640,19 @@ int main2() {
   stdio_usb_init();
   printf("*** HELLO BONOBO\n");
 
-  // Debugging: Put a distinctive pattern in dma_buffer, to see if it is
+  // Debugging: Put a distinctive pattern in xfer_buffer, to see if it is
   // changed.
-  for (uint i = 0; i < sizeof dma_buffer; i++) {
-    dma_buffer[i] =
+  for (uint i = 0; i < sizeof xfer_buffer; i++) {
+    xfer_buffer[i] =
         (byte)(i ^ 8);  // counts 8 to 15, then 0 to 7, then 24 to 31...
   }
 
-  int channel = dma_claim_unused_channel(/*required*/ true);
-  dma_channel_config config = dma_channel_get_default_config(channel);
-
   while (true) {
+    InitializePins(pio);
     SpoonFeed(pio);
 
     StartPortals(pio);
-    OperatePortals(pio, channel, &config);
+    OperatePortals(pio);
     StopPortals(pio);
   }
 }  // main2
