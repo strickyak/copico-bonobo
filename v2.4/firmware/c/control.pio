@@ -6,8 +6,12 @@
 
 .program control_pio
 .wrap_target
+    wait 0 gpio 22
+    wait 0 gpio 22
     wait 0 gpio 22 [3]
     in pins, 8     [3]
+    wait 1 gpio 22
+    wait 1 gpio 22
     wait 1 gpio 22 [7]
 .wrap
 

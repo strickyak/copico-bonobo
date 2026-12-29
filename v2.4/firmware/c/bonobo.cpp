@@ -162,52 +162,54 @@ class CircBuf {
 };
 CircBuf<90000> McpBuf;
 
-void StopPortals(PIO pio) {
-  constexpr uint smC = 0, smS = 1, smR = 2,
-                 smW = 3;  // control, status, read, & write.
+// Portal state machines split across PIO0 (outputs: status, read) and
+// PIO1 (inputs only: control, write) so each PIO block has plenty of room
+// for multi-WAIT edge debouncing.
+constexpr uint smS = 0, smR = 1;  // on pio0 (drive GD0..7 + G_DIR)
+constexpr uint smC = 0, smW = 1;  // on pio1 (read-only)
 
-  pio_sm_set_enabled(pio, smC, false);
-  pio_sm_set_enabled(pio, smS, false);
-  pio_sm_set_enabled(pio, smR, false);
-  pio_sm_set_enabled(pio, smW, false);
+void StopPortals() {
+  pio_sm_set_enabled(pio0, smS, false);
+  pio_sm_set_enabled(pio0, smR, false);
+  pio_sm_set_enabled(pio1, smC, false);
+  pio_sm_set_enabled(pio1, smW, false);
 
-  pio_clear_instruction_memory(pio);
+  pio_clear_instruction_memory(pio0);
+  pio_clear_instruction_memory(pio1);
 
-  pio_sm_restart(pio, smC);
-  pio_sm_restart(pio, smS);
-  pio_sm_restart(pio, smR);
-  pio_sm_restart(pio, smW);
+  pio_sm_restart(pio0, smS);
+  pio_sm_restart(pio0, smR);
+  pio_sm_restart(pio1, smC);
+  pio_sm_restart(pio1, smW);
 }
 
-void StartPortals(PIO pio) {
-  constexpr uint smC = 0, smS = 1, smR = 2,
-                 smW = 3;  // control, status, read, & write.
+void StartPortals() {
+  pio_sm_restart(pio0, smS);
+  pio_sm_restart(pio0, smR);
+  pio_sm_restart(pio1, smC);
+  pio_sm_restart(pio1, smW);
+  pio_clear_instruction_memory(pio0);
+  pio_clear_instruction_memory(pio1);
 
-  pio_sm_restart(pio, smC);
-  pio_sm_restart(pio, smS);
-  pio_sm_restart(pio, smR);
-  pio_sm_restart(pio, smW);
-  pio_clear_instruction_memory(pio);
+  const uint offsetS = pio_add_program(pio0, &status_pio_program);
+  status_pio_init(pio0, smS, offsetS);
 
-  const uint offsetC = pio_add_program(pio, &control_pio_program);
-  control_pio_init(pio, smC, offsetC);
+  const uint offsetR = pio_add_program(pio0, &read_pio_program);
+  read_pio_init(pio0, smR, offsetR);
 
-  const uint offsetS = pio_add_program(pio, &status_pio_program);
-  status_pio_init(pio, smS, offsetS);
+  const uint offsetC = pio_add_program(pio1, &control_pio_program);
+  control_pio_init(pio1, smC, offsetC);
 
-  const uint offsetR = pio_add_program(pio, &read_pio_program);
-  read_pio_init(pio, smR, offsetR);
+  const uint offsetW = pio_add_program(pio1, &write_pio_program);
+  write_pio_init(pio1, smW, offsetW);
 
-  const uint offsetW = pio_add_program(pio, &write_pio_program);
-  write_pio_init(pio, smW, offsetW);
+  printf("Portal prog offsets: C=%d(p1), S=%d(p0), R=%d(p0), W=%d(p1)\n",
+         offsetC, offsetS, offsetR, offsetW);
 
-  printf("Portal prog offsets: %d, %d, %d, %d\n", offsetC, offsetS, offsetR,
-         offsetW);
-
-  pio_sm_set_enabled(pio, smC, true);
-  pio_sm_set_enabled(pio, smS, true);
-  pio_sm_set_enabled(pio, smR, true);
-  pio_sm_set_enabled(pio, smW, true);
+  pio_sm_set_enabled(pio0, smS, true);
+  pio_sm_set_enabled(pio0, smR, true);
+  pio_sm_set_enabled(pio1, smC, true);
+  pio_sm_set_enabled(pio1, smW, true);
 }
 
 void Panic() {
@@ -288,9 +290,7 @@ void TimerStart(uint micros) {
 
 byte xfer_buffer[555];  // Max is supposed to be 64-ish.
 
-void OperatePortals(PIO pio) {
-  constexpr uint smC = 0, smS = 1, smR = 2,
-                 smW = 3;  // control, status, read, & write.
+void OperatePortals() {
   int count = 0;
   uint num_bytes_from_coco = 0;
   uint rx_got = 0;
@@ -302,11 +302,11 @@ void OperatePortals(PIO pio) {
   bool warned_smS = false;
 
   auto pump_fifos = [&]() {
-    while (tx_idx < tx_len && !pio_sm_is_tx_fifo_full(pio, smR)) {
-      pio_sm_put(pio, smR, xfer_buffer[tx_idx++]);
+    while (tx_idx < tx_len && !pio_sm_is_tx_fifo_full(pio0, smR)) {
+      pio_sm_put(pio0, smR, xfer_buffer[tx_idx++]);
     }
-    while (!pio_sm_is_rx_fifo_empty(pio, smW)) {
-      byte b = (byte)pio_sm_get(pio, smW);
+    while (!pio_sm_is_rx_fifo_empty(pio1, smW)) {
+      byte b = (byte)pio_sm_get(pio1, smW);
       if (rx_got < num_bytes_from_coco) {
         xfer_buffer[rx_got++] = b;
       } else {
@@ -333,17 +333,17 @@ void OperatePortals(PIO pio) {
       McpBuf.Put(octet);
     }
 
-    if (count > 0 && !warned_smS && !pio_sm_is_tx_fifo_empty(pio, smS) &&
+    if (count > 0 && !warned_smS && !pio_sm_is_tx_fifo_empty(pio0, smS) &&
         absolute_time_diff_us(last_cmd_time, get_absolute_time()) > 100000) {
       warned_smS = true;
       printf("[WARN: smS 'b' unread >100ms, last_cmd=%u smS=%u smR=%u tx=%u/%u smW=%u rx=%u/%u]\n",
-             last_cmd, pio_sm_get_tx_fifo_level(pio, smS),
-             pio_sm_get_tx_fifo_level(pio, smR), tx_idx, tx_len,
-             pio_sm_get_rx_fifo_level(pio, smW), rx_got, num_bytes_from_coco);
+             last_cmd, pio_sm_get_tx_fifo_level(pio0, smS),
+             pio_sm_get_tx_fifo_level(pio0, smR), tx_idx, tx_len,
+             pio_sm_get_rx_fifo_level(pio1, smW), rx_got, num_bytes_from_coco);
     }
     ////////////// From COCO
 
-    if (TryFifoGet(pio, smC, &octet)) {  // octet <- byte via Control Write
+    if (TryFifoGet(pio1, smC, &octet)) {  // octet <- byte via Control Write
       pump_fifos();
       const byte cmd_octet = octet;
       last_cmd = cmd_octet;
@@ -373,10 +373,10 @@ void OperatePortals(PIO pio) {
           }
         } while (buffered < n);
 
-        if (tx_idx < tx_len || !pio_sm_is_tx_fifo_empty(pio, smR)) {
+        if (tx_idx < tx_len || !pio_sm_is_tx_fifo_empty(pio0, smR)) {
           printf("[WARN: smR leftover before cmd=%u: tx=%u/%u fifo=%u]\n",
-                 cmd_octet, tx_idx, tx_len, pio_sm_get_tx_fifo_level(pio, smR));
-          pio_sm_clear_fifos(pio, smR);
+                 cmd_octet, tx_idx, tx_len, pio_sm_get_tx_fifo_level(pio0, smR));
+          pio_sm_clear_fifos(pio0, smR);
         }
 
         for (uint i = 0; i < n; i++) {
@@ -398,10 +398,10 @@ void OperatePortals(PIO pio) {
           Panic();
         }
 
-        if (rx_extra > 0 || !pio_sm_is_rx_fifo_empty(pio, smW)) {
+        if (rx_extra > 0 || !pio_sm_is_rx_fifo_empty(pio1, smW)) {
           printf("[WARN: smW leftover before cmd=%u: extra=%u fifo=%u]\n",
-                 cmd_octet, rx_extra, pio_sm_get_rx_fifo_level(pio, smW));
-          pio_sm_clear_fifos(pio, smW);
+                 cmd_octet, rx_extra, pio_sm_get_rx_fifo_level(pio1, smW));
+          pio_sm_clear_fifos(pio1, smW);
         }
 
         num_bytes_from_coco = n;
@@ -410,10 +410,10 @@ void OperatePortals(PIO pio) {
 
       } else if (cmd_octet == 250) {
         // QUERY SIZE OF MCP IN BUFFER
-        if (tx_idx < tx_len || !pio_sm_is_tx_fifo_empty(pio, smR)) {
+        if (tx_idx < tx_len || !pio_sm_is_tx_fifo_empty(pio0, smR)) {
           printf("[WARN: smR leftover before cmd=250: tx=%u/%u fifo=%u]\n",
-                 tx_idx, tx_len, pio_sm_get_tx_fifo_level(pio, smR));
-          pio_sm_clear_fifos(pio, smR);
+                 tx_idx, tx_len, pio_sm_get_tx_fifo_level(pio0, smR));
+          pio_sm_clear_fifos(pio0, smR);
         }
 
         uint size = McpBuf.NumBytesBuffered();
@@ -436,7 +436,7 @@ void OperatePortals(PIO pio) {
         if (rx_got != num_bytes_from_coco || rx_extra != 0) {
           printf("[WARN: PUSH got=%u/%u extra=%u smW_pc=%u g_wd=%d]\n",
                  rx_got, num_bytes_from_coco, rx_extra,
-                 pio_sm_get_pc(pio, smW), gpio_get(G_WD));
+                 pio_sm_get_pc(pio1, smW), gpio_get(G_WD));
         }
 
         // First byte of the group is 128 plus the size of the payload.
@@ -467,7 +467,7 @@ void OperatePortals(PIO pio) {
         if (rx_got != num_bytes_from_coco || rx_extra != 0) {
           printf("[WARN: cmd=248 got=%u/%u extra=%u smW_pc=%u g_wd=%d buf=%02x %02x]\n",
                  rx_got, num_bytes_from_coco, rx_extra,
-                 pio_sm_get_pc(pio, smW), gpio_get(G_WD),
+                 pio_sm_get_pc(pio1, smW), gpio_get(G_WD),
                  xfer_buffer[0], xfer_buffer[1]);
         }
         uint micros = (((uint)xfer_buffer[0]) << 8) + (uint)xfer_buffer[1];
@@ -481,10 +481,10 @@ void OperatePortals(PIO pio) {
         Panic();
       }  // what octet
 
-      if (!pio_sm_is_tx_fifo_empty(pio, smS)) {
+      if (!pio_sm_is_tx_fifo_empty(pio0, smS)) {
         printf("[WARN: smS fifo non-empty after cmd=%d]\n", cmd_octet);
       }
-      FifoPut(pio, smS, 'b');  // Good Status is 'b' for bonobo.
+      FifoPut(pio0, smS, 'b');  // Good Status is 'b' for bonobo.
 
       count++;
     }  // if TryFifoGet -> octet
@@ -651,9 +651,9 @@ int main2() {
     InitializePins(pio);
     SpoonFeed(pio);
 
-    StartPortals(pio);
-    OperatePortals(pio);
-    StopPortals(pio);
+    StartPortals();
+    OperatePortals();
+    StopPortals();
   }
 }  // main2
 

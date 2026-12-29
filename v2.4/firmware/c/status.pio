@@ -12,7 +12,9 @@
     mov osr, null    side 1     ; become inputs
     out pindirs, 8          [7] ; holdoff after strobe to ignore rising-edge bounce
 
-    wait 0 gpio 26              ; wait for READ STATUS strobe -----------------------
+    wait 0 gpio 26              ; debounce READ STATUS falling edge (3 samples)
+    wait 0 gpio 26
+    wait 0 gpio 26
 
     mov osr, ~ null             ; become outputs
     out pindirs, 8
@@ -20,7 +22,9 @@
     pull noblock     side 0     ; byte from FIFO, or 31 from X
     out pins, 8      side 0 [5] ; holdoff during strobe to ignore falling-edge bounce
 
-    wait 1 gpio 26          [1] ; wait for strobe to finish + hold time -------
+    wait 1 gpio 26          [1] ; debounce rising edge + hold time (3 samples)
+    wait 1 gpio 26          [1]
+    wait 1 gpio 26
 .wrap
 
 % c-sdk {
